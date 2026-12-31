@@ -254,7 +254,7 @@ static void *map_shm(gpu_dma_t *g, int fd, size_t len, off_t off, int align_log2
     return p;
 }
 
-gpu_dma_t *gpu_dma_open(void)
+gpu_dma_t *gpu_dma_open(int allow_devgc)
 {
     /* Every kernel structure used below (GPU records, VMID, GC softc, compute
        queue magic tuples) is specific to the 14.42 kernel layout. */
@@ -311,6 +311,21 @@ gpu_dma_t *gpu_dma_open(void)
     check_gpu_mapping(g, (uint64_t)(uintptr_t)g->xfer, "xfer");
     check_gpu_mapping(g, (uint64_t)(uintptr_t)g->cmd, "cmd");
 
+    /* First try the direct hardware HQD path. It does not open /dev/gc, so
+       the 14.42 driver never runs its destructive primary-ring reset while a
+       game owns the GPU. */
+    g->compute = gpu_compute_open_direct(g->verbose, (uint32_t)g->vmid,
+                                         compute_check_va, g);
+    if (g->compute) {
+        cr_log("GPU open: direct MMIO compute queue (no /dev/gc)");
+        return g;
+    }
+    cr_log("GPU open: direct compute queue unavailable");
+    if (!allow_devgc) {
+        cr_log("GPU open: legacy /dev/gc open disabled");
+        goto fail;
+    }
+
     g->gc_fd = open("/dev/gc", O_RDWR);
     if (g->gc_fd < 0) {
         cr_log("GPU open /dev/gc failed: errno %d (%s)", errno, strerror(errno));
@@ -318,11 +333,10 @@ gpu_dma_t *gpu_dma_open(void)
     }
     cr_log("GPU open: /dev/gc fd %d", g->gc_fd);
 
-    /* Prefer the direct compute ring/doorbell path: it is independent of the
-       graphics FRAME_OPEN owner gate. If queue creation or mapping validation
-       fails, keep the legacy /dev/gc submit path as fallback. */
+    /* Legacy /dev/gc compute queue path (requires the caller to have made the
+       GPU idle and switched the temporary GC authid when a game is running). */
     g->compute = gpu_compute_open(g->gc_fd, g->verbose, compute_check_va, g);
-    cr_log("GPU compute queue backend: %s", g->compute ? "ready" : "unavailable");
+    cr_log("GPU compute queue backend: %s", g->compute ? "ready (legacy)" : "unavailable");
     return g;
 
 fail:
@@ -607,13 +621,24 @@ static int gpu_transfer(gpu_dma_t *g, pid_t pid, uint64_t va, void *buf,
                 submitted = 1;
                 via_compute = 1;
                 glog(g, "GPU compute submit ok (%zu dwords)", batch_n);
-            } else {
+            } else if (g->gc_fd >= 0) {
                 cr_log("GPU compute submit failed: %s; trying legacy /dev/gc submit",
                        gpu_compute_last_error(g->compute));
             }
         }
 
         if (!submitted) {
+            if (g->gc_fd < 0) {
+                cr_log("GPU compute submit failed: %s; no legacy /dev/gc fallback",
+                       gpu_compute_last_error(g->compute));
+                if (kernel_copyin(&leaf.old_leaf, leaf.entry_kva, 8)) {
+                    cr_log("GPU PTE restore failed after compute error");
+                    g->fatal = 1;
+                } else {
+                    glog(g, "GPU PTE restored after compute error");
+                }
+                return -1;
+            }
             build_cmd(g, copy_src, copy_dst, (uint32_t)chunk, mark_va, seq);
             struct {
                 uint32_t pipe_id;

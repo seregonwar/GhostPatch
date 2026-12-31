@@ -20,11 +20,14 @@ with this program; if not, see <http://www.gnu.org/licenses/>. */
 #include <stdint.h>
 
 /* Direct compute queue (ring + doorbell) backend for FW 14.42.
-   It picks a direct (me, pipe, queue) HQD slot that is not active in any GC
-   client context, writes PM4 directly into a GPU-visible 16 KiB PQ ring and
-   rings the queue through the privileged doorbell ioctl while temporarily
-   hiding our context's suspend slot so the kernel does not wait on the
-   running game's persistent gfx owner. */
+   Two implementations share the same ring/PM4 submission code:
+   - direct MMIO (preferred): programs a free hidden HQD slot through the
+     kernel's GC MMIO mapping and MQD/doorbell globals; no /dev/gc open and no
+     GC client/gfx-owner state is touched, so a running game is not reset.
+   - legacy /dev/gc ioctl path (fallback): creates a GC client context and
+     queues through GC_IOCTL_QUEUE_CREATE / DOORBELL, temporarily hiding our
+     context's suspend slot so the kernel does not wait on the game's gfx
+     owner. */
 
 typedef struct gpu_compute gpu_compute_t;
 
@@ -34,13 +37,20 @@ typedef int (*gpu_compute_check_va_fn)(void *user, uint64_t va, const char *what
 
 gpu_compute_t *gpu_compute_open(int gc_fd, int verbose,
                                 gpu_compute_check_va_fn check_va, void *check_ud);
+/* Direct MMIO queue: no /dev/gc open, programs a hidden HQD slot using vmid
+   and the driver's MQD/doorbell globals. Returns NULL when the direct path is
+   unavailable on this firmware/state. */
+gpu_compute_t *gpu_compute_open_direct(int verbose, uint32_t vmid,
+                                       gpu_compute_check_va_fn check_va,
+                                       void *check_ud);
 void gpu_compute_close(gpu_compute_t *q);
 void gpu_compute_set_verbose(gpu_compute_t *q, int on);
 
 /* Read GC GRBM_STATUS via the kernel's mapped register aperture. Returns 0
    and fills *status on success, -1 when the aperture cannot be read. Bit 31
-   is GUI_ACTIVE; opening /dev/gc while it is set triggers the kernel's GC
-   primary-ring reset sequence, so callers pause the game until it clears. */
+   is GUI_ACTIVE; opening the legacy /dev/gc path while it is set triggers
+   the kernel's GC primary-ring reset sequence, so legacy callers pause the
+   game until it clears. The direct MMIO HQD path does not need /dev/gc. */
 int  gpu_compute_grbm_status(uint32_t *status);
 int  gpu_compute_ready(const gpu_compute_t *q);
 

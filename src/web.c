@@ -233,18 +233,22 @@ static void clflush_range(const void *p, size_t n)
 }
 
 /* ---- on-demand GPU state ---------------------------------------------
-   Open /dev/gc and the compute queue for one request, then close them when
-   idle so the payload never holds GC/gfx ownership while a game runs. */
+   Open the GPU DMA session for one request, then close it when idle so the
+   payload never holds a queue or /dev/gc context while a game runs. The
+   14.42 primary path programs a hidden HQD directly through MMIO; the
+   /dev/gc path is only a legacy fallback. */
 
 static gpu_dma_t *g_gpu;
 static int g_gpu_fatal;
 static pthread_mutex_t g_gpu_mtx = PTHREAD_MUTEX_INITIALIZER;
 
-/* Opening /dev/gc while GRBM_STATUS.GUI_ACTIVE is set makes the 14.42
-   driver run its primary-ring/microcode reset sequence, which destroys the
-   running game's graphics state. Stop the game briefly until the GPU drains
-   (GUI_ACTIVE clears), perform the open, then resume the game. If the GPU
-   does not drain, refuse the open rather than resetting the game. */
+/* Legacy /dev/gc fallback only: opening /dev/gc while
+   GRBM_STATUS.GUI_ACTIVE is set makes the 14.42 driver run its
+   primary-ring/microcode reset sequence, which destroys the running game's
+   graphics state. Stop the game briefly until the GPU drains (GUI_ACTIVE
+   clears), perform the open, then resume the game. If the GPU does not
+   drain, refuse the open rather than resetting the game. The primary path
+   (direct MMIO HQD setup) never opens /dev/gc and does not call this. */
 static int gpu_pause_game_for_open(pid_t pid)
 {
     uint32_t st = 0;
@@ -279,25 +283,65 @@ static int gpu_pause_game_for_open(pid_t pid)
 static int gpu_ready_locked(void)
 {
     if (g_gpu_fatal) return -1;
-    if (!g_gpu) {
-        cr_target_t t;
-        char terr[160] = "";
-        pid_t pause_pid = 0;
-        if (cr_target_resolve(&t, terr, sizeof terr) == 0) {
-            if (gpu_pause_game_for_open(t.pid) != 0)
-                return -1;
-            pause_pid = t.pid;
+    if (g_gpu) return 0;
+
+    cr_target_t t;
+    char terr[160] = "";
+    int have_game = cr_target_resolve(&t, terr, sizeof terr) == 0;
+
+    /* Preferred 14.42 path: program a hidden compute HQD directly through
+       the GC MMIO/MQD globals. This never opens /dev/gc, so the driver's
+       primary-ring reset cannot run and the game keeps GPU ownership. */
+    if (cr_fw_is_1442()) {
+        g_gpu = gpu_dma_open(0);
+        if (g_gpu) {
+            cr_log("GPU open: direct MMIO compute queue ready");
+            return 0;
         }
-        g_gpu = gpu_dma_open();
-        if (pause_pid > 0) {
-            if (kill(pause_pid, SIGCONT) != 0)
-                cr_log("GPU open: SIGCONT pid %d failed: errno %d (%s)",
-                       (int)pause_pid, errno, strerror(errno));
-        }
-        if (!g_gpu) {
-            cr_log("GPU open failed");
+        cr_log("GPU open: direct MMIO compute queue unavailable%s",
+               have_game ? " while a game is running" : "");
+    }
+
+    /* Legacy /dev/gc fallback. Only here do we need the game paused until
+       GRBM_STATUS.GUI_ACTIVE clears before opening the device. */
+    pid_t pause_pid = 0;
+    if (have_game) {
+        if (gpu_pause_game_for_open(t.pid) != 0)
+            return -1;
+        pause_pid = t.pid;
+    } else {
+        uint32_t st = 0;
+        if (gpu_compute_grbm_status(&st) != 0 || (st & 0x80000000u) != 0) {
+            cr_log("GPU open: legacy /dev/gc refused with GPU active "
+                   "(GRBM_STATUS 0x%08x)", st);
             return -1;
         }
+    }
+
+    /* Make gc_open pick its non-reset proc-gen 1 branch (driver helper
+       sub_A01FC0 checks this authid class) while opening /dev/gc. */
+    uint64_t saved_authid = kernel_get_ucred_authid(getpid());
+    int auth_switched = 0;
+    if (saved_authid &&
+        kernel_set_ucred_authid(getpid(), 0x4800000000000021ULL) == 0)
+        auth_switched = 1;
+    else
+        cr_log("GPU open: temporary GC authid switch unavailable");
+
+    g_gpu = gpu_dma_open(1);
+
+    if (auth_switched &&
+        kernel_set_ucred_authid(getpid(), saved_authid) != 0)
+        cr_log("GPU open: failed to restore authid 0x%llx",
+               (unsigned long long)saved_authid);
+    if (pause_pid > 0) {
+        if (kill(pause_pid, SIGCONT) != 0)
+            cr_log("GPU open: SIGCONT pid %d failed: errno %d (%s)",
+                   (int)pause_pid, errno, strerror(errno));
+    }
+    if (!g_gpu) {
+        cr_log("GPU open failed");
+        return -1;
     }
     return 0;
 }

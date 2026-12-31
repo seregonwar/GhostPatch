@@ -5,9 +5,10 @@
 detects the running game, resolves patches, and applies or dry-runs them with
 backends tailored to the console firmware:
 
-- **Firmware 14.42 (`0x14420000`)** — GPU DMA (`/dev/gc` + direct compute-queue
-  ring) and DMAP (CPU direct-map) backends. GPU is opt-in; DMAP is used for
-  normal memory and safely refuses execute-only pages.
+- **Firmware 14.42 (`0x14420000`)** - GPU DMA (direct MMIO compute-queue
+  ring, with legacy `/dev/gc` fallback) and DMAP (CPU direct-map) backends.
+  GPU is opt-in; DMAP is used for normal memory and safely refuses
+  execute-only pages.
 - **Firmware 10.01 (`0x10010000`)** — DMAP backend only. On 10.01 the DMAP
   alias of a process execute-only page is non-XO, so code patches can be
   applied through DMAP without the 14.42 GPU stack.
@@ -36,10 +37,12 @@ a browser or the JSON API.
     14.42 XO pages are refused and the GPU backend is selected explicitly.
   - **DMAP** — `kernel_copyin`/`kernel_copyout` through the kernel direct map.
     Supports XO code pages only on 10.01, where the DMAP alias is non-XO.
-  - **GPU DMA** — 14.42-only backend. Rewrites a fresh GPU page-table leaf to
+  - **GPU DMA** - 14.42-only backend. Rewrites a fresh GPU page-table leaf to
     the target frame, copies via `PM4 DMA_DATA`, and restores the leaf. The
-    primary path uses the hidden user-special compute queue and doorbell
-    ioctl; the legacy `/dev/gc` `GPU_GC_SUBMIT` path remains as fallback.
+    primary path programs a hidden user-special compute HQD directly through
+    the kernel's GC MMIO/MQD/doorbell mappings (no `/dev/gc` open, no game
+    reset); the legacy `/dev/gc` compute-queue and `GPU_GC_SUBMIT` paths
+    remain as fallback when the GPU is idle.
   - **mdbg** — read-only debug memory reads (`/api/read` only). Used on 10.01
     Auto reads; rejected for writes and patch application.
 - **XO page protection** — writes to execute-only pages require an explicit
@@ -95,13 +98,28 @@ Consequences:
 - For XO text patches on 14.42, select **Backend: GPU DMA** explicitly
   (`backend=gpu`). Auto never opens `/dev/gc` while DMAP is available.
 
-The 14.42 GPU backend uses `/dev/gc` and the direct compute-queue path. If the
-GPU is busy with a running game, the payload stops the game briefly and waits
-for `GRBM_STATUS.GUI_ACTIVE` to clear before opening `/dev/gc`; if the GPU does
-not drain, it aborts the open instead of triggering the driver's destructive
-reset sequence. The compute queue path avoids taking the game's gfx-ring
-ownership, reports GC gfx-owner release after every ioctl, detaches its
-context before closing `/dev/gc`, and restores the remaining game owner.
+The 14.42 GPU backend has two paths:
+
+1. **Direct MMIO HQD (primary).** GhostPatch selects a free hidden HQD slot
+   (magic slots 60/61), snapshots the driver's preallocated MQD page for that
+   slot, builds the 4 KiB MQD image with the same tables the queue-create
+   handler uses, and programs the CP/HQD registers through the kernel's GC
+   MMIO aperture (`qword_3FDA538`) and doorbell pointer (`qword_3DB1BF8`). It
+   verifies `CP_HQD_ACTIVE` is clear before activation, uses the game's GPU
+   VMID only for its own ring/rptr/EOP mappings, and tears the queue down
+   with the driver's dequeue sequence before restoring the MQD snapshot. It
+   **never opens `/dev/gc`** and never touches the game's GC context, gfx
+   ownership or primary rings. GC client processes are briefly paused with
+   `SIGSTOP` only while the shared `GRBM_GFX_CNTL` selector is being written
+   and are resumed before the DMA runs. This is the path intended for XO text
+   patches while a game is running.
+2. **Legacy `/dev/gc` fallback.** Only if the direct queue is unavailable and
+   the caller allows a device open: GhostPatch stops the game and waits for
+   `GRBM_STATUS.GUI_ACTIVE` to clear, refuses the open if it does not drain,
+   temporarily switches to the non-reset GC authid class for `gc_open`, then
+   uses the GC queue ioctls or `GPU_GC_SUBMIT`. It releases the gfx-ring
+   ownership after every ioctl and detaches its context before closing
+   `/dev/gc`, restoring the remaining game owner.
 
 ### XO exemption list
 
@@ -296,10 +314,11 @@ and the script stops rather than mixing two processes.
 - **14.42 XO text is protected by NPTXO** in addition to guest PTEs. DMAP
   cannot bypass it; use explicit GPU DMA for XO patches and test carefully.
   DMAP is verified for normal (non-XO) pages and as the default Auto backend.
-- Opening `/dev/gc` while a game owns the GPU can trigger a destructive reset
-  in the 14.42 driver. Always prefer Auto/DMAP for non-XO work; explicit GPU
-  use is experimental and the payload aborts GPU open if `GRBM_STATUS` does
-  not drain.
+- Opening `/dev/gc` while a game owns the GPU triggers the 14.42 driver's
+  destructive primary-ring reset. The primary GPU path programs a hidden HQD
+  directly through the GC MMIO/MQD/doorbell mappings and does not open
+  `/dev/gc`; the legacy fallback is used only when the direct queue is
+  unavailable and the GPU has been confirmed idle.
 - GPU page-table manipulation is delicate; an unexpected error can require a
   console restart. The backend uses fresh GPU leaves and restores them after
   every transfer, and on a GPU timeout reports `GPU fatal: restart the PS5`.
@@ -331,8 +350,8 @@ and the script stops rather than mixing two processes.
 src/
   game_patch.c/h     PS-Game-Patch XML parser (from ps5upload, GPLv3)
   patch_engine.c/h   pattern resolution, conflicts, apply/rollback
-  gpu_dma.c/h        GPU DMA via alias PTE + /dev/gc (14.42)
-  gpu_compute.c/h    direct user-special compute queue ring/doorbell injector
+  gpu_dma.c/h        GPU DMA via alias PTE (direct HQD / legacy /dev/gc, 14.42)
+  gpu_compute.c/h    direct MMIO hidden-HQD setup + compute queue ring/doorbell
   mem_backend.c/h    process PTE inspection, DMAP access, mdbg read, firmware gates
   xolist.c/h         XO exemption list reader (read-only) and SELF/authid parser
   target.c/h         game, PID, module, version detection
