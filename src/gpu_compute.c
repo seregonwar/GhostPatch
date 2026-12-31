@@ -788,6 +788,15 @@ gpu_compute_t *gpu_compute_open(int gc_fd, int verbose,
 {
     if (gc_fd < 0) return NULL;
 
+    /* Queue-create magic tuples, ioctls and HQD slots below are specific to
+       the 14.42 GC driver. Do not send them to any other firmware. */
+    uint32_t fw = kernel_get_fw_version();
+    if ((fw & FW_1442_MASK) != FW_1442) {
+        cr_log("GPU compute: firmware 0x%08x is not 14.42; GPU DMA backend disabled",
+               fw);
+        return NULL;
+    }
+
     gpu_compute_t *q = (gpu_compute_t *)calloc(1, sizeof *q);
     if (!q) return NULL;
     q->fd = gc_fd;

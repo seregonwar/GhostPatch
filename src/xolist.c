@@ -8,6 +8,8 @@
 #include <unistd.h>
 #include <ps5/kernel.h>
 
+#include "mem_backend.h"
+
 #define SELF_ORBIS_MAGIC    0x1D3D154F
 #define SELF_PROSPERO_MAGIC 0xEEF51454
 
@@ -35,6 +37,9 @@ static uint64_t list_va(void)
 
 int cr_xolist_count(void)
 {
+    /* CR_XOLIST_OFF is a 14.42 kernel offset: never dereference it on other
+       firmware families (e.g. 10.01). */
+    if (!cr_fw_is_1442()) return -1;
     uint64_t l = list_va();
     uint32_t n = 0;
     uint64_t id = 0;

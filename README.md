@@ -1,6 +1,6 @@
 # CheatRunner-ng
 
-**PS5 cheat runner with a web dashboard for `ps-game-patch` XML patches, with a GPU DMA backend designed for firmware 14.42.**
+**PS5 cheat runner with a web dashboard for `ps-game-patch` XML patches, with a GPU DMA backend designed for firmware 14.42 and DMAP-only support for firmware 10.01.**
 
 CheatRunner-ng is a standalone ELF payload: send it to the console loader, open the HTTP dashboard (port **7422**), and it applies patches in the [illusionyy/ps-game-patch](https://github.com/illusionyy/ps-game-patch) format (`bytes`, `bytes32`, `mask`, etc.) to the memory of the running game.
 
@@ -21,7 +21,7 @@ Unlike classic loaders that read/write `.text` through `mdbg` or DMAP, on 14.42 
 - Lists every `<Metadata>` compatible with TitleID, `AppVer`, `AppElf`, plus its line count.
 - **Dry-run**: resolves patterns and verifies memory through the selected backend without writing.
 - **Apply**: all-or-nothing writes with backup, read-back verification, and rollback on error.
-- Memory backends: **Auto** (DMAP first, GPU fallback if DMAP is unavailable), **GPU DMA**, **DMAP** (CPU/direct map; refuses XO pages and works only on non-XO data).
+- Memory backends: **Auto** (DMAP first, GPU fallback if DMAP is unavailable), **GPU DMA**, **DMAP** (CPU/direct map; on 10.01 it also patches execute-only game code through the non-XO DMAP alias, while on 14.42 XO pages stay refused).
 - **XO exemption list** panel/API (read-only): reads the kernel exemption list (`0x20A4690`) and shows the running game's authority id and whether it is listed. Writing the list is **disabled**: on 14.42 it is a confirmed dead end and causes a kernel panic.
 - Refuses to write to execute-only pages until **Allow writing to execute-only (XO) pages** is checked (to avoid accidental tests).
 - **GPU Selftest** with detailed diagnostics: verifies GPU visibility of the transfer/command buffers, logs VMID/root, alias leaf shift, old/new PTE values, physical address, ioctl results/retries, marker latency, and the first differing byte if a copy mismatches.
@@ -50,20 +50,34 @@ Patches that modify PS5 game `.text` typically use `mask` (pattern scan) and the
 Requirements:
 
 - WSL/Linux with `make`, `python3`, `clang`/`lld`;
-- a **[ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk)** checkout updated with **14.42** support (`crt/kernel.c` must contain `case 0x14420000`, `KERNEL_ADDRESS_DMAP_BASE`, `kernel_proc_getpaddr`).
+- a **[ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk)** checkout updated with **14.42** support (`crt/kernel.c` must contain `case 0x14420000`) and **10.01** support (`case 0x10010000`), `KERNEL_ADDRESS_DMAP_BASE`, `kernel_proc_getpaddr`.
   - The old local SDK that stops at 13.60 **will not work**: on 14.42 the CRT exits with `-ENOSYS` before reaching `main`.
-  - On this machine a build of `ps5-payload-dev/sdk` master with `crt1.o` rebuilt was used.
+  - A build of `ps5-payload-dev/sdk` master with `crt1.o` rebuilt was used.
   - `tools/fetch-sdk-1442.sh` automates this: it downloads the prebuilt SDK v0.50 release, clones `ps5-payload-dev/sdk` master, rebuilds `crt1.o`, and installs it with the current `kernel.h`.
+  - The same ELF runs on both firmware families: support is selected at runtime from `kernel_get_fw_version()`.
 
 ```sh
 tools/fetch-sdk-1442.sh "$HOME/ps5-payload-sdk"
 export PS5_PAYLOAD_SDK="$HOME/ps5-payload-sdk"
+export LLVM_CONFIG=/usr/bin/llvm-config-18   # must match the installed LLVM used by the SDK wrappers
 make            # -> build/CheatRunner-ng.elf
 make test       # host self-test: parser + engine (synthetic + real XML when present)
 make clean
 ```
 
 Build tested successfully: `build/CheatRunner-ng.elf` (64-bit PIE x86-64 ELF, stripped).
+
+### Building for firmware 10.01
+
+The `0x10010000` (10.01) kernel offsets are already in `ps5-payload-dev/sdk` master, so no source change is needed to target 10.01; a normal build produces an ELF that runs on either 10.01 or 14.42:
+
+```sh
+export PS5_PAYLOAD_SDK="$HOME/ps5-payload-sdk"
+export LLVM_CONFIG=/usr/bin/llvm-config-18
+make VERSION=0.1.0-1001   # -> build/CheatRunner-ng.elf (version string embedded in dashboard/API)
+```
+
+On 10.01 the 14.42-only GPU DMA backend is disabled automatically at runtime and the payload uses the DMAP backend only (see *Firmware 10.01 notes* below).
 
 ### CI and releases
 
@@ -86,9 +100,9 @@ Build tested successfully: `build/CheatRunner-ng.elf` (64-bit PIE x86-64 ELF, st
 3. Send `build/CheatRunner-ng.elf` to elfldr (port 9021).
 4. Open `http://<PS5-IP>:7422/` from a PC/phone (the port can be changed in `/data/CheatRunner-ng/config.ini` with `port=...`).
 5. Launch the game, press **Refresh**, and verify the target information.
-6. **First GPU validation**: press **GPU Selftest**. It runs 3 GPU read/write rounds on its own buffer through an alias PTE (it does not touch the game).
+6. **First validation**: press **Selftest memoria**. On 14.42 it runs 3 GPU read/write rounds on its own buffer through an alias PTE; on 10.01 it exercises the page-table walk and the DMAP alias read/write (it never touches the game).
 7. Pick a patch and press **Dry-run**: it verifies patterns and protections without writing.
-8. Only after that, check **Allow writing to execute-only (XO) pages** and press **Apply**.
+8. Only after that, check **Allow writing to execute-only (XO) pages** and press **Apply** (on 10.01, execute-only code pages are writable through the DMAP alias; on 14.42 only the GPU backend can write them, so if the dry-run reports XO writes select **Backend: GPU DMA** / `backend=gpu` before applying).
 
 ### Manual diagnostics
 
@@ -103,15 +117,32 @@ Main endpoints:
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/api/status` | FW, GPU state, running game |
+| GET | `/api/status` | FW, GPU/DMAP state (`gpuSupported`, `dmap`), running game |
 | GET | `/api/patches` | List of XML patches compatible with the running game |
-| POST | `/api/apply?file=...&meta=N&dry_run=0/1&allow_code=0/1&backend=auto|gpu|dmap` | Apply one `<Metadata>` entry |
-| POST | `/api/selftest` | GPU DMA test on its own memory |
-| GET | `/api/exempt` | Read the XO exemption list and the running game's authority id/status (read-only) |
-| POST | `/api/exempt` | Always refused: writing the XO exemption list is disabled on 14.42 |
-| GET | `/api/read?va=0x...&len=N` | GPU read of a game VA |
+| POST | `/api/apply?file=...&meta=N&dry_run=0/1&allow_code=0/1&backend=auto|gpu|dmap` | Apply one `<Metadata>` entry (`auto` = DMAP first, GPU on 14.42 only) |
+| POST | `/api/selftest` | 14.42: GPU DMA test on its own memory; other FW: DMAP/selftest |
+| GET | `/api/exempt` | Read the XO exemption list and the running game's authority id/status (read-only; 14.42 offset, `supported:false` on 10.01) |
+| POST | `/api/exempt` | Always refused: writing the XO exemption list is disabled |
+| GET | `/api/read?va=0x...&len=N&backend=auto|gpu|dmap|mdbg` | Read a game VA (GPU on 14.42; on 10.01 `auto` tries Sony `mdbg` first, then DMAP; `len` up to 65536) |
 | POST | `/api/write?va=0x...&hex=...&allow_code=0/1&backend=auto|gpu|dmap` | Write + verification |
 | GET | `/api/logs` | Latest log lines |
+
+---
+
+## Firmware 10.01 notes (DMAP-only)
+
+- **Why there is no GPU path**: the GPU DMA backend in `gpu_dma.c`/`gpu_compute.c` is built from 14.42 kernel offsets (GPU VMID records at `data_base+0x2EFA570`, GC softc/owner slots, direct compute queue ioctls `0xC0408121`/`0xC010811C`/`0xC00C810E`, magic tuples) and is only correct on the 14.42 family. On any other firmware `gpu_dma_open()`, `gpu_compute_open()`, `cr_xolist_*()` and `/api/exempt` refuse to run, `/api/status` reports `gpu: "unsupported", gpuSupported:false`, and `backend=gpu` returns an explicit error. This prevents sending 14.42-only ioctls/offsets to a 10.01 kernel.
+- **What is used instead**: the DMAP backend in `mem_backend.c`:
+  1. `walk_pte()` walks the target process page table using the SDK offsets (`KERNEL_OFFSET_PROC_P_VMSPACE = 0x200`, `VMSPACE_VM_PMAP = 0x2e8`, `pm_pml4/cr3` at `+0x20/+0x28`; for 10.01 these match the SDK's `KERNEL_OFFSET_VMSPACE_VM_PMAP = 0x2e8`).
+  2. `dmap_page_safe()` checks the process PTE and the direct-map alias PTE. On 10.01 a process PTE with the XO bit (1<<58) is allowed through the alias when the alias PTE itself is not XO; on 14.42 process-XO pages remain refused because direct-map access traps there.
+  3. Data is copied via `kernel_copyin`/`kernel_copyout` on `KERNEL_ADDRESS_DMAP_BASE + physical_address`, with the DMAP base derived at payload start by the SDK CRT (works on 10.01).
+- **Kernel offsets** used on 10.01 come from `ps5-payload-dev/sdk` master `case 0x10010000` (`ALLPROC +0x2765D70`, `ROOTVNODE +0x2FA3510`, `SECURITY_FLAGS +0x0D79064`, `BUS_DATA_DEVICES +0x1F65718`, `VMSPACE_P_ROOT 0x1d0`, `VMSPACE_VM_PMAP 0x2e8`); the self-jailbreak (`privilege.c`), module lookup (`kproc+0x3e8` dynlib list) and target resolution use the same SDK helpers.
+- **Patch compatibility on 10.01**: data patches and code patches both work. Data goes through the DMAP alias; code on process-XO pages is written through the same non-XO DMAP alias. Verified on hardware against `PPSA06980` `01.000.000`: Master Code (2 caves + 2 hooks, 4 XO writes) was applied through DMAP and the patched hook/cave bytes read back identically while the game kept running; No Cooldown and Inf Money planned correctly in dry-run. The engine still requires **Allow writing to execute-only (XO) pages** for XO targets and reports the XO-write count in dry-run/apply results.
+- **Reading execute-only pages (mdbg)**: `/api/read` accepts `backend=mdbg`, which calls the SDK's `mdbg_copyout()` (Sony's debug memory-read syscall, temporarily using the coredump authid + full caps and restoring them). On 10.01 `auto` tries `mdbg` first and only falls back to DMAP if it fails, so `/api/read` can be used to dump the decrypted game module; DMAP can also read process-XO pages through the alias on 10.01. `backend=mdbg` is read-only and rejected for writes.
+- **Selftest on 10.01**: `POST /api/selftest` runs a DMAP self-test on the payload's own buffer (PTE walk + DMAP alias read/write + readback), which validates the exact primitives patches use without touching the game.
+- **Exemption list**: `0x20A4690` is a 14.42 offset, so on 10.01 `/api/exempt` returns `supported:false` and does not read it.
+
+> Status: the 10.01 build compiles with the SDK master CRT (`case 0x10010000`), passes the host tests, and has been exercised on a physical 10.01 console: PTE probing, DMAP writes to execute-only game text, and a full Master Code apply (5 writes, 4 on XO pages) on `PPSA06980` `01.000.000` all succeeded. Run **Selftest memoria** first and use **Dry-run** before applying patches.
 
 ---
 
@@ -155,7 +186,7 @@ src/
   patch_engine.c/h   pattern resolution, conflicts, apply/rollback
   gpu_dma.c/h        GPU DMA via alias PTE + /dev/gc (14.42)
   gpu_compute.c/h    direct user-special compute queue ring/doorbell injector
-  mem_backend.c/h    process PTE inspection and DMAP fallback (refuses XO pages)
+  mem_backend.c/h    process PTE inspection and DMAP fallback (10.01 allows XO game pages via the non-XO alias; 14.42 refuses XO)
   xolist.c/h         XO exemption list reader (read-only) + SELF/authid parser
   target.c/h         game, PID, module, version detection
   web.c/h            HTTP server + JSON API

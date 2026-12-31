@@ -62,12 +62,12 @@ summary{cursor:pointer;color:var(--dim)}
       <div class="msg" id="msg"></div>
       <div class="toolbar">
         <button onclick="refresh(true)">Aggiorna</button>
-        <button onclick="selftest()">GPU Selftest</button>
+        <button onclick="selftest()">Selftest memoria</button>
         <label class="small"><input type="checkbox" id="allowCode" checked>Consenti scrittura su pagine execute-only (XO)</label>
         <label class="small"><input type="checkbox" id="verboseGpu">Log GPU dettagliato</label>
         <select id="backend" title="Backend memoria">
-          <option value="auto">Backend: Auto (DMAP → GPU)</option>
-          <option value="gpu">Backend: GPU DMA</option>
+          <option value="auto">Backend: Auto (DMAP → GPU su 14.42)</option>
+          <option value="gpu">Backend: GPU DMA (solo 14.42)</option>
           <option value="dmap">Backend: DMAP (solo non-XO)</option>
         </select>
       </div>
@@ -122,8 +122,19 @@ function renderStatus(d){
   $("ver").textContent = "v" + d.version;
   $("fw").textContent = d.firmware;
   const gpu = $("gpu");
-  gpu.textContent = d.gpuFatal ? "GPU fatal" : (d.gpu === "ready" ? "GPU pronto" : (d.gpu === "idle" ? "GPU idle" : "GPU " + d.gpu));
-  gpu.className = "badge " + (d.gpuFatal ? "bad" : (d.gpu === "ready" ? "ok" : ""));
+  if (d.gpuSupported === false) {
+    gpu.textContent = "DMAP " + (d.dmap ? "pronto" : "non disp.") + " · GPU solo 14.42";
+    gpu.className = "badge " + (d.dmap ? "ok" : "bad");
+  } else {
+    gpu.textContent = d.gpuFatal ? "GPU fatal" : (d.gpu === "ready" ? "GPU pronto" : (d.gpu === "idle" ? "GPU idle" : "GPU " + d.gpu));
+    gpu.className = "badge " + (d.gpuFatal ? "bad" : (d.gpu === "ready" ? "ok" : ""));
+  }
+  const be = $("backend");
+  if (be) {
+    const gpuOpt = Array.from(be.options).find(o => o.value === "gpu");
+    if (gpuOpt) gpuOpt.disabled = !d.gpuSupported;
+    if (!d.gpuSupported && be.value === "gpu") be.value = "auto";
+  }
   const g = d.game || {};
   if (!g.running) {
     state.target = null;
@@ -191,6 +202,10 @@ async function loadExempt(){
   try {
     const d = await api("/api/exempt");
     const g = d.game || {};
+    if (d.supported === false) {
+      $("exempt").innerHTML = '<span class="badge">Lista esenzione XO non disponibile su questo firmware (offset solo 14.42)</span>';
+      return;
+    }
     const count = d.count < 0 ? '<span class="badge bad">LISTA NON VALIDA</span>' : (d.count + " ID in lista");
     let game = "Nessun gioco in esecuzione";
     if (g.running) {
@@ -220,7 +235,7 @@ async function applyPatch(i, dry){
 }
 async function refreshStatusOnly(){ try { renderStatus(await api("/api/status")); } catch(e){} await refreshLog(); }
 async function selftest(){
-  msg("Eseguo GPU selftest...", true);
+  msg("Eseguo selftest memoria...", true);
   try {
     const d = await api("/api/selftest", { method: "POST" });
     msg(d.message || (d.ok ? "Selftest OK" : "Selftest fallito"), d.ok);

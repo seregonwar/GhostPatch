@@ -320,6 +320,7 @@ enum {
     CR_BACKEND_AUTO = 0,
     CR_BACKEND_GPU = 1,
     CR_BACKEND_DMAP = 2,
+    CR_BACKEND_MDBG = 3,
 };
 
 static int backend_from_name(const char *s)
@@ -327,6 +328,7 @@ static int backend_from_name(const char *s)
     if (!s || !s[0] || !strcasecmp(s, "auto")) return CR_BACKEND_AUTO;
     if (!strcasecmp(s, "gpu")) return CR_BACKEND_GPU;
     if (!strcasecmp(s, "dmap") || !strcasecmp(s, "cpu")) return CR_BACKEND_DMAP;
+    if (!strcasecmp(s, "mdbg")) return CR_BACKEND_MDBG;
     return -1;
 }
 
@@ -339,7 +341,15 @@ typedef struct {
 static int mread(void *ctx, uint64_t va, void *buf, size_t len)
 {
     memctx_t *m = (memctx_t *)ctx;
-    if (m->use_dmap) return cr_dmap_read(m->pid, va, buf, len);
+    if (m->use_dmap) {
+        /* 10.01 only: mdbg reads execute-only pages through the debug
+           interface, with the DMAP alias as fallback. On 14.42 keep the
+           original DMAP-only read path unchanged. */
+        if (cr_dmap_xo_capable()) {
+            if (cr_mdbg_read(m->pid, va, buf, len) == 0) return 0;
+        }
+        return cr_dmap_read(m->pid, va, buf, len);
+    }
     return gpu_dma_read_va(m->gpu, m->pid, va, buf, len);
 }
 static int mwrite(void *ctx, uint64_t va, const void *buf, size_t len)
@@ -406,12 +416,17 @@ static void handle_status(const char *query, sb_t *sb, int *status)
     sb_puts(sb, "{\"ok\":true,\"version\":");
     sb_json_str(sb, CR_VERSION);
     sb_printf(sb, ",\"firmware\":\"0x%08x\"", kernel_get_fw_version());
+    int gpu_supported = cr_fw_is_1442();
     sb_puts(sb, ",\"gpu\":");
-    if (g_gpu_fatal) sb_puts(sb, "\"fatal\"");
+    if (!gpu_supported) sb_puts(sb, "\"unsupported\"");
+    else if (g_gpu_fatal) sb_puts(sb, "\"fatal\"");
     else if (g_gpu) sb_puts(sb, "\"ready\"");
     else sb_puts(sb, "\"idle\"");
     sb_puts(sb, ",\"gpuFatal\":");
     sb_puts(sb, g_gpu_fatal ? "true" : "false");
+    sb_printf(sb, ",\"gpuSupported\":%s,\"dmap\":%s",
+              gpu_supported ? "true" : "false",
+              cr_dmap_available() ? "true" : "false");
     sb_puts(sb, ",\"game\":");
     if (running) target_json(sb, &t);
     else {
@@ -572,10 +587,23 @@ static int apply_one(const char *file, int meta_index, int dry_run, int allow_co
            dry_run, allow_code,
            req_backend == CR_BACKEND_GPU ? "gpu" : req_backend == CR_BACKEND_DMAP ? "dmap" : "auto");
 
+    int gpu_supported = cr_fw_is_1442();
+    if (req_backend == CR_BACKEND_GPU && !gpu_supported) {
+        snprintf(msg, msg_cap,
+                 "GPU DMA backend is only available on firmware 14.42 (this console is 0x%08x); use backend=dmap",
+                 kernel_get_fw_version());
+        free(lines);
+        free(xml);
+        return -1;
+    }
     pthread_mutex_lock(&g_gpu_mtx);
     int rc = -1;
     int use_dmap = 0, use_gpu = 0;
     if (req_backend == CR_BACKEND_DMAP) {
+        use_dmap = 1;
+    } else if (req_backend == CR_BACKEND_AUTO && !gpu_supported) {
+        /* The GPU DMA backend is 14.42-only: on other firmwares the direct
+           map is the only backend. */
         use_dmap = 1;
     } else if (req_backend == CR_BACKEND_AUTO) {
         /* Prefer DMAP: a running game owns the GPU graphics pipe, so a GPU
@@ -602,10 +630,15 @@ static int apply_one(const char *file, int meta_index, int dry_run, int allow_co
                           engine_log, NULL, &plan, perr, sizeof perr) != 0) {
             cr_log("plan failed: %s", perr);
             snprintf(msg, msg_cap, "plan failed: %s", perr);
-        } else if (use_dmap && plan.xo_writes) {
+        } else if (use_dmap && plan.xo_writes && !cr_dmap_xo_capable()) {
+            /* 14.42 (and any firmware without the verified DMAP XO alias):
+               refuse execute-only targets up front, exactly as before. */
             snprintf(msg, msg_cap,
-                     "DMAP cannot touch execute-only pages (%d writes); use GPU backend explicitly or apply only non-XO data patches",
-                     plan.xo_writes);
+                     "DMAP cannot touch execute-only pages (%d writes); %s",
+                     plan.xo_writes,
+                     gpu_supported
+                         ? "use GPU backend explicitly or apply only non-XO data patches"
+                         : "the GPU backend is unavailable on this firmware, so only non-XO data patches can be applied");
             gp_plan_free(&plan);
         } else {
             if (used_backend) *used_backend = use_dmap ? "dmap" : "gpu";
@@ -695,6 +728,131 @@ static void log_diff(const char *what, const uint8_t *want, const uint8_t *got, 
            what, i, i < len ? want[i] : 0, i < len ? got[i] : 0, wh, gh);
 }
 
+extern unsigned long KERNEL_ADDRESS_DMAP_BASE;
+
+/* DMAP self-test used on firmwares where the 14.42 GPU backend is disabled.
+   It exercises the same primitives patches rely on: process page-table walk
+   (cr_page_xo/walk_pte), DMAP alias lookup and kernel_copyin/kernel_copyout
+   on a buffer owned by the payload. */
+static int run_dmap_selftest(char *msg, size_t msg_cap)
+{
+    const size_t len = 0x4000;
+    uint8_t *buf = (uint8_t *)mmap(NULL, 0x10000, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (buf == MAP_FAILED) {
+        snprintf(msg, msg_cap, "mmap failed errno %d", errno);
+        cr_log("selftest: %s", msg);
+        return -1;
+    }
+    uint8_t *got = (uint8_t *)malloc(len);
+    uint8_t *want = (uint8_t *)malloc(len);
+    int fails = 0;
+    if (!cr_dmap_available()) {
+        snprintf(msg, msg_cap, "DMAP base unavailable");
+        cr_log("selftest: %s", msg);
+        fails = 1;
+    } else if (!got || !want) {
+        snprintf(msg, msg_cap, "out of memory");
+        cr_log("selftest: %s", msg);
+        fails = 1;
+    }
+    if (!fails) {
+        uint64_t gpte = 0, gpa = 0, gdpte = 0;
+        int gx = -1;
+        if (cr_pte_probe(getpid(), (uint64_t)(uintptr_t)buf, &gpte, &gpa, &gdpte) == 0) {
+            gx = (int)((gpte >> 58) & 1);
+            cr_log("selftest: own buffer pa=0x%llx pte=0x%llx dpte=0x%llx xo=%d dmapxo=%d",
+                   (unsigned long long)gpa, (unsigned long long)gpte,
+                   (unsigned long long)gdpte, gx, (int)((gdpte >> 58) & 1));
+        } else {
+            cr_log("selftest: pte probe failed on own buffer 0x%llx",
+                   (unsigned long long)(uintptr_t)buf);
+        }
+        uint64_t cpte = 0, cpa = 0, cdpte = 0;
+        if (cr_pte_probe(getpid(), (uint64_t)(uintptr_t)&run_dmap_selftest,
+                         &cpte, &cpa, &cdpte) == 0)
+            cr_log("selftest: own code pa=0x%llx pte=0x%llx dpte=0x%llx xo=%d dmapxo=%d",
+                   (unsigned long long)cpa, (unsigned long long)cpte,
+                   (unsigned long long)cdpte, (int)((cpte >> 58) & 1),
+                   (int)((cdpte >> 58) & 1));
+    }
+    if (!fails) {
+        for (size_t i = 0; i < len; i++) buf[i] = (uint8_t)(i * 131u + 17u);
+        memcpy(want, buf, len);
+        cr_log("selftest: dmap read 0x%zx bytes at 0x%llx (pid %d)", len,
+               (unsigned long long)(uintptr_t)buf, (int)getpid());
+        if (cr_dmap_read(getpid(), (uint64_t)(uintptr_t)buf, got, len) != 0) {
+            snprintf(msg, msg_cap, "DMAP read failed");
+            cr_log("selftest: DMAP read failed");
+            fails = 1;
+        } else if (memcmp(got, want, len) != 0) {
+            log_diff("selftest dmap read", want, got, len);
+            snprintf(msg, msg_cap, "DMAP read mismatch");
+            fails = 1;
+        }
+    }
+    if (!fails) {
+        for (size_t i = 0; i < len; i++) want[i] = (uint8_t)(i * 37u + 5u);
+        if (cr_dmap_write(getpid(), (uint64_t)(uintptr_t)buf, want, len) != 0) {
+            snprintf(msg, msg_cap, "DMAP write failed");
+            cr_log("selftest: DMAP write failed");
+            fails = 1;
+        } else if (memcmp(buf, want, len) != 0) {
+            snprintf(msg, msg_cap, "DMAP write not visible to CPU");
+            cr_log("selftest: DMAP write landed in another frame? CPU buffer differs");
+            fails = 1;
+        } else {
+            memset(got, 0, len);
+            if (cr_dmap_read(getpid(), (uint64_t)(uintptr_t)buf, got, len) != 0 ||
+                memcmp(got, want, len) != 0) {
+                snprintf(msg, msg_cap, "DMAP readback failed after write");
+                cr_log("selftest: DMAP readback failed after write");
+                fails = 1;
+            }
+        }
+    }
+    if (!fails)
+        snprintf(msg, msg_cap, "DMAP selftest OK (walk_pte + DMAP alias read/write)");
+    cr_log("selftest: %s", msg);
+    free(got);
+    free(want);
+    munmap(buf, 0x10000);
+    return fails ? -1 : 0;
+}
+
+static void handle_xoprobe(const char *query, sb_t *sb, int *status)
+{
+    *status = 200;
+    int have = 0;
+    uint64_t va = parse_hex_param(query, "va", &have);
+    pid_t pid = 0;
+    if (strstr(query, "self=1")) {
+        if (!have) va = (uint64_t)(uintptr_t)&run_dmap_selftest;
+        pid = getpid();
+    } else {
+        cr_target_t t;
+        char terr[160] = "";
+        if (cr_target_resolve(&t, terr, sizeof terr) != 0) {
+            sb_puts(sb, "{\"ok\":false,\"error\":"); sb_json_str(sb, terr); sb_puts(sb, "}");
+            return;
+        }
+        if (!have) va = t.base;
+        pid = t.pid;
+    }
+    uint64_t pte = 0, pa = 0, dpte = 0;
+    int rc = cr_pte_probe(pid, va, &pte, &pa, &dpte);
+    cr_log("xoprobe: pid=%d va=0x%llx walk=%d pte=0x%llx pa=0x%llx dpte=0x%llx",
+           (int)pid, (unsigned long long)va, rc, (unsigned long long)pte,
+           (unsigned long long)pa, (unsigned long long)dpte);
+    sb_printf(sb, "{\"ok\":%s,\"pid\":%d,\"va\":\"0x%llx\",\"walk\":%d,"
+                  "\"pte\":\"0x%llx\",\"pa\":\"0x%llx\",\"dpte\":\"0x%llx\","
+                  "\"proc_xo\":%d,\"dmap_xo\":%d}",
+              rc == 0 ? "true" : "false", (int)pid, (unsigned long long)va, rc,
+              (unsigned long long)pte, (unsigned long long)pa,
+              (unsigned long long)dpte,
+              (int)((pte >> 58) & 1), (int)((dpte >> 58) & 1));
+}
+
 static void handle_selftest(const char *query, sb_t *sb, int *status)
 {
     (void)query;
@@ -708,6 +866,15 @@ static void handle_selftest(const char *query, sb_t *sb, int *status)
                (unsigned long long)t.base);
     else
         cr_log("selftest: start (no game running: %s)", terr);
+    if (!cr_fw_is_1442()) {
+        char smsg[256] = "";
+        int failed = run_dmap_selftest(smsg, sizeof smsg) != 0;
+        sb_puts(sb, "{\"ok\":");
+        sb_puts(sb, failed ? "false" : "true");
+        sb_puts(sb, ",\"message\":"); sb_json_str(sb, smsg);
+        sb_puts(sb, "}");
+        return;
+    }
     const size_t len = 0x4000;
     uint8_t *buf = (uint8_t *)mmap(NULL, 0x10000, PROT_READ | PROT_WRITE,
                                    MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -808,8 +975,6 @@ static void handle_selftest(const char *query, sb_t *sb, int *status)
     sb_puts(sb, "}");
 }
 
-extern unsigned long KERNEL_ADDRESS_DMAP_BASE;
-
 static void handle_kprobe(const char *query, sb_t *sb, int *status)
 {
     (void)query;
@@ -847,8 +1012,8 @@ static void handle_read(const char *query, sb_t *sb, int *status)
     int ok = 0;
     uint64_t va = parse_hex_param(query, "va", &ok);
     int len = parse_int_param(query, "len", 64);
-    if (!ok || len <= 0 || len > 4096) {
-        sb_puts(sb, "{\"ok\":false,\"error\":\"need va=0x... and len=1..4096\"}");
+    if (!ok || len <= 0 || len > 65536) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"need va=0x... and len=1..65536\"}");
         return;
     }
     cr_target_t t;
@@ -858,21 +1023,59 @@ static void handle_read(const char *query, sb_t *sb, int *status)
         return;
     }
     int verbose = parse_int_param(query, "verbose", 0) != 0;
-    cr_log("web: read request va=0x%llx len=%d", (unsigned long long)va, len);
+    char bname[16] = "";
+    param_get(query, "backend", bname, sizeof bname);
+    int backend = backend_from_name(bname);
+    if (backend < 0) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"backend must be auto, gpu, dmap or mdbg\"}");
+        return;
+    }
+    cr_log("web: read request va=0x%llx len=%d backend=%s", (unsigned long long)va, len,
+           bname[0] ? bname : "auto");
     uint8_t *b = (uint8_t *)malloc((size_t)len);
     int rc = -1;
-    pthread_mutex_lock(&g_gpu_mtx);
-    if (b && gpu_ready_locked() == 0) {
-        if (verbose) gpu_dma_set_verbose(g_gpu, 1);
-        rc = gpu_dma_read_va(g_gpu, t.pid, va, b, (size_t)len);
-        gpu_finish_locked();
+    const char *used = "?";
+    if (b) {
+        if (backend == CR_BACKEND_DMAP) {
+            used = "dmap";
+            rc = cr_dmap_available() ? cr_dmap_read(t.pid, va, b, (size_t)len) : -1;
+        } else if (backend == CR_BACKEND_MDBG) {
+            used = "mdbg";
+            rc = cr_mdbg_read(t.pid, va, b, (size_t)len);
+        } else if (backend == CR_BACKEND_AUTO && !cr_fw_is_1442()) {
+            /* 14.42-only GPU backend: try Sony's mdbg debug read first (it
+               may be able to read execute-only code pages), then fall back
+               to DMAP for everything that is not marked XO. */
+            used = "mdbg";
+            rc = cr_mdbg_read(t.pid, va, b, (size_t)len);
+            if (rc != 0 && cr_dmap_available()) {
+                used = "dmap";
+                rc = cr_dmap_read(t.pid, va, b, (size_t)len);
+            }
+        } else {
+            used = "gpu";
+            pthread_mutex_lock(&g_gpu_mtx);
+            if (gpu_ready_locked() == 0) {
+                if (verbose) gpu_dma_set_verbose(g_gpu, 1);
+                rc = gpu_dma_read_va(g_gpu, t.pid, va, b, (size_t)len);
+                gpu_finish_locked();
+            }
+            pthread_mutex_unlock(&g_gpu_mtx);
+            if (rc != 0 && backend == CR_BACKEND_AUTO && cr_dmap_available()) {
+                used = "dmap";
+                rc = cr_dmap_read(t.pid, va, b, (size_t)len);
+            }
+        }
     }
-    pthread_mutex_unlock(&g_gpu_mtx);
     if (rc != 0) {
-        sb_puts(sb, "{\"ok\":false,\"error\":\"GPU read failed\"}");
+        if (backend == CR_BACKEND_GPU && !cr_fw_is_1442()) {
+            sb_puts(sb, "{\"ok\":false,\"error\":\"GPU DMA backend is only available on firmware 14.42; use backend=dmap or backend=mdbg\"}");
+        } else {
+            sb_printf(sb, "{\"ok\":false,\"error\":\"memory read failed (backend=%s)\"}", used);
+        }
     } else {
         sb_puts(sb, "{\"ok\":true,\"va\":\"0x");
-        sb_printf(sb, "%llx\",\"hex\":\"", (unsigned long long)va);
+        sb_printf(sb, "%llx\",\"backend\":\"%s\",\"hex\":\"", (unsigned long long)va, used);
         for (int i = 0; i < len; i++) sb_printf(sb, "%02x", b[i]);
         sb_puts(sb, "\"}");
     }
@@ -917,13 +1120,27 @@ static void handle_write(const char *query, sb_t *sb, int *status)
     param_get(query, "backend", bname, sizeof bname);
     int backend = backend_from_name(bname);
     if (backend < 0) {
-        sb_puts(sb, "{\"ok\":false,\"error\":\"backend must be auto, gpu or dmap\"}");
+        sb_puts(sb, "{\"ok\":false,\"error\":\"backend must be auto, gpu or dmap (mdbg is read-only)\"}");
+        return;
+    }
+    if (backend == CR_BACKEND_MDBG) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"backend=mdbg is read-only; use auto, gpu or dmap for writes\"}");
+        return;
+    }
+    int gpu_supported = cr_fw_is_1442();
+    if (backend == CR_BACKEND_GPU && !gpu_supported) {
+        char emsg[192];
+        snprintf(emsg, sizeof emsg,
+                 "GPU DMA backend is only available on firmware 14.42 (this console is 0x%08x); use backend=dmap",
+                 kernel_get_fw_version());
+        sb_puts(sb, "{\"ok\":false,\"error\":"); sb_json_str(sb, emsg); sb_puts(sb, "}");
         return;
     }
     pthread_mutex_lock(&g_gpu_mtx);
     int rc = -1;
     int use_dmap = 0, use_gpu = 0;
     if (backend == CR_BACKEND_DMAP) use_dmap = 1;
+    else if (!gpu_supported) use_dmap = 1;
     else if (gpu_ready_locked() == 0) use_gpu = 1;
     else if (backend == CR_BACKEND_AUTO) use_dmap = 1;
     if (use_dmap && !cr_dmap_available()) use_dmap = 0;
@@ -979,8 +1196,8 @@ static void handle_exempt(const char *method, const char *query, sb_t *sb, int *
     (void)query;
     *status = 200;
     if (!strcmp(method, "POST")) {
-        cr_log("web: exemption list write request refused (writes disabled on 14.42)");
-        sb_puts(sb, "{\"ok\":false,\"error\":\"exemption list writes are disabled: writing the authmgr exemption list is a confirmed dead end on 14.42 and causes a kernel panic\"}");
+        cr_log("web: exemption list write request refused (writes disabled)");
+        sb_puts(sb, "{\"ok\":false,\"error\":\"exemption list writes are disabled: writing the authmgr exemption list is a confirmed dead end and causes a kernel panic\"}");
         return;
     }
     cr_target_t t;
@@ -999,12 +1216,14 @@ static void handle_exempt(const char *method, const char *query, sb_t *sb, int *
     }
 
     uint64_t ids[CR_XOLIST_MAX];
-    int n = cr_xolist_ids(ids, CR_XOLIST_MAX);
+    int supported = cr_fw_is_1442();
+    int n = supported ? cr_xolist_ids(ids, CR_XOLIST_MAX) : -1;
     int slot = -1;
     int on_list = 0;
     if (id_ok && n >= 0) on_list = cr_xolist_find(gid, &slot) == 1;
 
-    sb_puts(sb, "{\"ok\":true,\"readOnly\":true,\"count\":");
+    sb_printf(sb, "{\"ok\":true,\"readOnly\":true,\"supported\":%s,\"count\":",
+              supported ? "true" : "false");
     if (n >= 0) sb_printf(sb, "%d", n); else sb_puts(sb, "-1");
     sb_puts(sb, ",\"ids\":[");
     if (n >= 0) {
@@ -1116,6 +1335,8 @@ static void handle_request(int fd, const char *method, const char *path, const c
         handle_selftest(query, &sb, &status);
     } else if (!strcmp(method, "GET") && !strcmp(path, "/api/kprobe")) {
         handle_kprobe(query, &sb, &status);
+    } else if (!strcmp(method, "GET") && !strcmp(path, "/api/xoprobe")) {
+        handle_xoprobe(query, &sb, &status);
     } else if (!strcmp(method, "GET") && !strcmp(path, "/api/logs")) {
         handle_logs(query, &sb, &status);
     } else if (!strcmp(method, "GET") && !strcmp(path, "/api/exempt")) {

@@ -1,12 +1,17 @@
-# CheatRunner-ng - PS5 cheat runner focused on PS-Game-Patch XML and FW 14.42
+# CheatRunner-ng - PS5 cheat runner focused on PS-Game-Patch XML
+#
+# Firmware support: 14.42 uses the GPU DMA + DMAP backends; 10.01 (and other
+# firmwares known to the SDK) uses the DMAP backend only (the 14.42-only GPU
+# path is disabled at runtime).
 #
 # Build:
 #   make                 -> build/CheatRunner-ng.elf
 #   make test            -> host self-test (parser + planning engine)
 #   make clean
 #
-# PS5_PAYLOAD_SDK must point to a ps5-payload-sdk that has 14.42 support
-# (ps5-payload-dev/sdk master, crt/kernel.c case 0x14420000).
+# PS5_PAYLOAD_SDK must point to a ps5-payload-sdk that has 14.42 and 10.01
+# support (ps5-payload-dev/sdk master, crt/kernel.c cases 0x14420000 and
+# 0x10010000).
 
 VERSION ?= 0.1.0
 BUILD   := build

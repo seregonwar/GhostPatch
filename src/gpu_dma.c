@@ -256,6 +256,14 @@ static void *map_shm(gpu_dma_t *g, int fd, size_t len, off_t off, int align_log2
 
 gpu_dma_t *gpu_dma_open(void)
 {
+    /* Every kernel structure used below (GPU records, VMID, GC softc, compute
+       queue magic tuples) is specific to the 14.42 kernel layout. */
+    uint32_t fw = kernel_get_fw_version();
+    if ((fw & 0xffff0000u) != 0x14420000u) {
+        cr_log("GPU DMA backend disabled: firmware 0x%08x is not 14.42", fw);
+        return NULL;
+    }
+
     gpu_dma_t *g = (gpu_dma_t *)calloc(1, sizeof *g);
     if (!g) return NULL;
     g->gc_fd = g->buf_fd = g->alias_fd = -1;

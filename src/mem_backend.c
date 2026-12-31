@@ -2,6 +2,7 @@
 
 #include <string.h>
 #include <ps5/kernel.h>
+#include <ps5/mdbg.h>
 
 #define VMSPACE_VM_PMAP 0x2e8
 #define PTE_V     1ull
@@ -51,6 +52,23 @@ int cr_page_xo(pid_t pid, uint64_t va, int *is_xo)
     return 0;
 }
 
+int cr_pte_probe(pid_t pid, uint64_t va, uint64_t *pte_out, uint64_t *pa_out,
+                 uint64_t *dpte_out)
+{
+    uint64_t pte = 0, pa = 0;
+    if (walk_pte(pid, va, &pte, &pa) != 0) return -1;
+    if (pte_out) *pte_out = pte;
+    if (pa_out) *pa_out = pa;
+    if (dpte_out) {
+        uint64_t dpte = 0;
+        *dpte_out = 0;
+        if (KERNEL_ADDRESS_DMAP_BASE &&
+            walk_pte(0, (uint64_t)KERNEL_ADDRESS_DMAP_BASE + pa, &dpte, NULL) == 0)
+            *dpte_out = dpte;
+    }
+    return 0;
+}
+
 int cr_kernel_phys(uint64_t va, uint64_t *paddr, uint64_t *pte_out)
 {
     uint64_t pte = 0, pa = 0;
@@ -65,14 +83,52 @@ int cr_dmap_available(void)
     return KERNEL_ADDRESS_DMAP_BASE != 0;
 }
 
-/* 1 only when both the process mapping and the kernel direct map alias are
-   readable and not execute-only. */
+int cr_fw_is_1442(void)
+{
+    return (kernel_get_fw_version() & 0xffff0000u) == 0x14420000u;
+}
+
+/* Chunked because the SDK helper's internal loop stops after the first
+   successful mdbg_call result; small requests keep every call well defined. */
+int cr_mdbg_read(pid_t pid, uint64_t va, void *buf, size_t len)
+{
+    uint8_t *out = (uint8_t *)buf;
+    if (!buf || !len) return -1;
+    for (size_t done = 0; done < len; ) {
+        size_t chunk = len - done;
+        if (chunk > 0x1000) chunk = 0x1000;
+        if (mdbg_copyout(pid, (intptr_t)(va + done), out + done, chunk) != 0)
+            return -1;
+        done += chunk;
+    }
+    return 0;
+}
+
+/* On 10.01 the XO bit is enforced by the CPU through the process page table
+   (bit 58), while the same physical frame is also mapped in the kernel direct
+   map without the XO bit. kernel_copyin/copyout through that DMA alias reach
+   the page safely and the game's CPU keeps executing it normally. This is
+   verified on 10.01 hardware only; keep the strict refusal on 14.42 and on
+   any firmware where the direct-map XO behaviour has not been proven. */
+static int fw_dmap_xo_allowed(void)
+{
+    return (kernel_get_fw_version() & 0xffff0000u) == 0x10010000u;
+}
+
+int cr_dmap_xo_capable(void)
+{
+    return fw_dmap_xo_allowed();
+}
+
+/* 1 when the physical page can be accessed without trapping. The process PTE
+   XO bit is allowed only on the 10.01 family, and the direct-map alias PTE
+   itself must never be marked XO. */
 static int dmap_page_safe(pid_t pid, uint64_t va)
 {
     uint64_t pte = 0, paddr = 0;
     if (!KERNEL_ADDRESS_DMAP_BASE) return 0;
     if (walk_pte(pid, va, &pte, &paddr) != 0) return 0;
-    if (pte & PTE_XO) return 0;
+    if ((pte & PTE_XO) && !fw_dmap_xo_allowed()) return 0;
     uint64_t dpte = 0;
     if (walk_pte(0, KERNEL_ADDRESS_DMAP_BASE + paddr, &dpte, NULL) != 0) return 0;
     if (dpte & PTE_XO) return 0;
@@ -86,7 +142,7 @@ static int dmap_transfer(pid_t pid, uint64_t va, void *buf, size_t len, int is_w
     size_t done = 0;
     while (done < len) {
         /* Refuse the whole chunk before touching any page of it if any page
-           in the chunk is execute-only or cannot be verified. */
+           in the chunk is inaccessible or cannot be verified. */
         size_t probe = len - done;
         if (probe > 0x4000) probe = 0x4000;
         for (size_t o = 0; o < probe; o += 0x1000) {

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Install a PS5 payload SDK with firmware 14.42 support.
+# Install a PS5 payload SDK with firmware 14.42 and 10.01 support.
 #
 # The released ps5-payload-sdk zip (v0.50) contains the prebuilt libraries,
 # stubs and compiler wrappers, while the rolling ps5-payload-dev/sdk master
-# contains the 14.42 kernel offsets and runtime helpers. This script combines
-# them by rebuilding crt1.o from master and copying it plus kernel.h into the
-# release tree.
+# contains the 14.42 and 10.01 kernel offsets and runtime helpers. This script
+# combines them by rebuilding crt1.o from master and copying it plus kernel.h
+# into the release tree.
 #
 # Usage: tools/fetch-sdk-1442.sh [destination]
 #   destination defaults to $HOME/ps5-payload-sdk
