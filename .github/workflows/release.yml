@@ -125,7 +125,7 @@ jobs:
             [[ "$version" == *-* ]] && prerelease=true
           fi
 
-          name="CheatRunner-ng ${tag}"
+          name="GhostPatch ${tag}"
           if [ "$channel" != "stable" ]; then
             name="${name} (${channel})"
           fi
@@ -192,9 +192,9 @@ jobs:
         run: |
           make clean
           make -j"$(nproc)" VERSION="$VERSION"
-          sha256sum build/CheatRunner-ng.elf > build/CheatRunner-ng.elf.sha256
-          file build/CheatRunner-ng.elf
-          cat build/CheatRunner-ng.elf.sha256
+          sha256sum build/GhostPatch.elf > build/GhostPatch.elf.sha256
+          file build/GhostPatch.elf
+          cat build/GhostPatch.elf.sha256
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
@@ -205,7 +205,7 @@ jobs:
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           draft: ${{ needs.prepare.outputs.draft == 'true' }}
           files: |
-            build/CheatRunner-ng.elf
-            build/CheatRunner-ng.elf.sha256
+            build/GhostPatch.elf
+            build/GhostPatch.elf.sha256
           generate_release_notes: true
           fail_on_unmatched_files: true

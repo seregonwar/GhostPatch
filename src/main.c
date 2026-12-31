@@ -45,7 +45,7 @@ int main(void)
     cr_mkdirs(CR_DATA_DIR "/patches/xml_prospero");
     cr_mkdirs(CR_DATA_DIR "/patches/xml");
     cr_log_rotate();
-    cr_log("CheatRunner-ng %s starting (fw 0x%08x)", CR_VERSION, kernel_get_fw_version());
+    cr_log("GhostPatch %s starting (fw 0x%08x)", CR_VERSION, kernel_get_fw_version());
     if (cr_unjail_self() != 0)
         cr_log("continuing without full sandbox escape; game file access may be limited");
 

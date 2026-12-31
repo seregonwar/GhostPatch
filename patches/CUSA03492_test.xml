@@ -4,7 +4,7 @@
      The executable's mapped image starts with its ELF interpreter path
      "/libexec/ld-elf.so.1". After process startup that string is unused, so
      changing the final character to '2' is a harmless observable marker. -->
-<Metadata Title="Star Wars Racer Revenge" Name="GPU smoke test (interp marker)" Author="CheatRunner-ng" AppVer="all" ImageBase="0x0" AppElf="eboot.bin">
+<Metadata Title="Star Wars Racer Revenge" Name="GPU smoke test (interp marker)" Author="GhostPatch" AppVer="all" ImageBase="0x0" AppElf="eboot.bin">
  <PatchList>
   <Line Type="byte" Address="0x13" Value="0x32"/>
  </PatchList>

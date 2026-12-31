@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Dump the running game's memory (decrypted eboot) via CheatRunner-ng.
+"""Dump the running game's memory (decrypted eboot) via GhostPatch.
 
 Uses GET /api/status to find the running game's base/size (or explicit
 --base/--size) and reads the module with GET /api/read?backend=mdbg in
-64 KiB chunks, falling back to 4 KiB pages when a chunk fails (unmapped
-holes are zero-filled and reported).
+64 KiB chunks, falling back to page-aligned 4 KiB reads when a chunk fails
+(unmapped holes are zero-filled and reported). Each request is bound to the
+original target pid so a game restart cannot mix two processes.
 
 Example:
     python tools/dump_mem.py --host 192.168.1.50 \
@@ -37,19 +38,21 @@ def http_json(opener, url, timeout):
     return json.loads(raw.decode("utf-8"))
 
 
-def read_chunk(opener, base_url, backend, va, length, timeout):
+def read_chunk(opener, base_url, backend, va, length, timeout, pid):
     q = urllib.parse.urlencode(
-        {"va": "0x%x" % va, "len": length, "backend": backend}
+        {"va": "0x%x" % va, "len": length, "backend": backend, "pid": pid}
     )
     res = http_json(opener, "%s/api/read?%s" % (base_url, q), timeout)
     if not res.get("ok"):
+        if res.get("error") == "target pid changed":
+            sys.exit("target process changed during dump")
         return None, res.get("error", "unknown error")
     return bytes.fromhex(res["hex"]), None
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__
-                                 or "Dump game memory via CheatRunner-ng")
+                                 or "Dump game memory via GhostPatch")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7422)
     ap.add_argument("--scheme", default="http")
@@ -78,10 +81,13 @@ def main():
     if not g.get("running"):
         sys.exit("no game running: %s" % g.get("error", "?"))
 
+    pid = g.get("pid")
+    if pid is None:
+        sys.exit("target pid missing from /api/status")
     base = parse_int(args.base) if args.base else parse_int(g["base"])
     size = parse_int(args.size) if args.size else parse_int(g["size"])
     print("target pid=%s title=%s ver=%s base=0x%x size=0x%x" % (
-        g.get("pid"), g.get("titleId"), g.get("version"), base, size))
+        pid, g.get("titleId"), g.get("version"), base, size))
 
     img = bytearray(size)
     holes = []
@@ -91,23 +97,29 @@ def main():
     while off < size:
         n = min(chunk, size - off)
         data, err = read_chunk(opener, base_url, args.backend, base + off, n,
-                               args.timeout)
+                               args.timeout, pid)
         nreq += 1
         if data is not None and len(data) == n:
             img[off:off + n] = data
         else:
-            # Retry page by page; record pages that are genuinely unmapped.
+            # Retry in absolute-page-aligned slices; record slices that are
+            # genuinely unmapped without discarding readable partial pages.
             print("  chunk 0x%x failed (%s); retrying page by page" % (
                 base + off, err))
-            for p in range(0, n, PAGE):
-                m = min(PAGE, n - p)
+            cur = base + off
+            chunk_end = cur + n
+            while cur < chunk_end:
+                page_end = (cur & ~(PAGE - 1)) + PAGE
+                m = min(page_end, chunk_end) - cur
                 d, e = read_chunk(opener, base_url, args.backend,
-                                  base + off + p, m, args.timeout)
+                                  cur, m, args.timeout, pid)
                 nreq += 1
+                cur_off = cur - base
                 if d is not None and len(d) == m:
-                    img[off + p:off + p + m] = d
+                    img[cur_off:cur_off + m] = d
                 else:
-                    holes.append((base + off + p, m, e))
+                    holes.append((cur, m, e))
+                cur += m
         off += n
         if (off // chunk) % 64 == 0 or off >= size:
             dt = time.time() - t0
@@ -118,7 +130,7 @@ def main():
         f.write(img)
     meta = {
         "source": base_url,
-        "pid": g.get("pid"),
+        "pid": pid,
         "titleId": g.get("titleId"),
         "version": g.get("version"),
         "exe": g.get("exe"),

@@ -41,6 +41,7 @@
 
 static const char *const g_roots[] = {
     CR_PATCH_ROOT,
+    CR_LEGACY_DATA_DIR "/patches",
     "/data/cheatrunner/patches",
     "/data/elf-arsenal/patches",
 };
@@ -342,12 +343,13 @@ static int mread(void *ctx, uint64_t va, void *buf, size_t len)
 {
     memctx_t *m = (memctx_t *)ctx;
     if (m->use_dmap) {
-        /* 10.01 only: mdbg reads execute-only pages through the debug
-           interface, with the DMAP alias as fallback. On 14.42 keep the
-           original DMAP-only read path unchanged. */
-        if (cr_dmap_xo_capable()) {
-            if (cr_mdbg_read(m->pid, va, buf, len) == 0) return 0;
-        }
+        /* On 10.01 (the only firmware where DMAP may touch XO pages) try
+           Sony's debug read first, with the DMAP alias as fallback. On
+           14.42 DMAP only serves non-XO pages; NPTXO-protected text is
+           refused by dmap_page_safe(). */
+        if (cr_dmap_xo_capable() &&
+            cr_mdbg_read(m->pid, va, buf, len) == 0)
+            return 0;
         return cr_dmap_read(m->pid, va, buf, len);
     }
     return gpu_dma_read_va(m->gpu, m->pid, va, buf, len);
@@ -424,9 +426,10 @@ static void handle_status(const char *query, sb_t *sb, int *status)
     else sb_puts(sb, "\"idle\"");
     sb_puts(sb, ",\"gpuFatal\":");
     sb_puts(sb, g_gpu_fatal ? "true" : "false");
-    sb_printf(sb, ",\"gpuSupported\":%s,\"dmap\":%s",
+    sb_printf(sb, ",\"gpuSupported\":%s,\"dmap\":%s,\"dmapXo\":%s",
               gpu_supported ? "true" : "false",
-              cr_dmap_available() ? "true" : "false");
+              cr_dmap_available() ? "true" : "false",
+              cr_dmap_xo_capable() ? "true" : "false");
     sb_puts(sb, ",\"game\":");
     if (running) target_json(sb, &t);
     else {
@@ -691,6 +694,10 @@ static void handle_apply(const char *query, sb_t *sb, int *status)
         sb_puts(sb, "{\"ok\":false,\"error\":\"backend must be auto, gpu or dmap\"}");
         return;
     }
+    if (backend == CR_BACKEND_MDBG) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"backend=mdbg is read-only; use auto, gpu or dmap for writes\"}");
+        return;
+    }
     cr_log("web: apply request file=%s meta=%d dry_run=%d allow_code=%d backend=%s verbose=%d",
            file, meta, dry_run, allow_code, bname[0] ? bname : "auto", verbose);
     gp_result_t res;
@@ -855,8 +862,10 @@ static void handle_xoprobe(const char *query, sb_t *sb, int *status)
 
 static void handle_selftest(const char *query, sb_t *sb, int *status)
 {
-    (void)query;
     *status = 200;
+    char bname[16] = "";
+    param_get(query, "backend", bname, sizeof bname);
+    int gpu_requested = !strcasecmp(bname, "gpu");
     cr_target_t t;
     char terr[160] = "";
     int game_running = cr_target_resolve(&t, terr, sizeof terr) == 0;
@@ -866,6 +875,23 @@ static void handle_selftest(const char *query, sb_t *sb, int *status)
                (unsigned long long)t.base);
     else
         cr_log("selftest: start (no game running: %s)", terr);
+    if (gpu_requested && !cr_fw_is_1442()) {
+        sb_puts(sb, "{\"ok\":false,\"message\":\"GPU DMA selftest is only available on firmware 14.42\"}");
+        return;
+    }
+    /* The default memory selftest uses DMAP when available, on 14.42 too.
+       This verifies the exact primitives used by patches without opening
+       /dev/gc or touching the game. The GPU selftest is opt-in with
+       backend=gpu (or used when DMAP is unavailable on 14.42). */
+    if (!gpu_requested && cr_dmap_available()) {
+        char smsg[256] = "";
+        int failed = run_dmap_selftest(smsg, sizeof smsg) != 0;
+        sb_puts(sb, "{\"ok\":");
+        sb_puts(sb, failed ? "false" : "true");
+        sb_puts(sb, ",\"message\":"); sb_json_str(sb, smsg);
+        sb_puts(sb, "}");
+        return;
+    }
     if (!cr_fw_is_1442()) {
         char smsg[256] = "";
         int failed = run_dmap_selftest(smsg, sizeof smsg) != 0;
@@ -1022,12 +1048,21 @@ static void handle_read(const char *query, sb_t *sb, int *status)
         sb_puts(sb, "{\"ok\":false,\"error\":"); sb_json_str(sb, err); sb_puts(sb, "}");
         return;
     }
+    int expect_pid = parse_int_param(query, "pid", 0);
+    if (expect_pid != 0 && (int)t.pid != expect_pid) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"target pid changed\"}");
+        return;
+    }
     int verbose = parse_int_param(query, "verbose", 0) != 0;
     char bname[16] = "";
     param_get(query, "backend", bname, sizeof bname);
     int backend = backend_from_name(bname);
     if (backend < 0) {
         sb_puts(sb, "{\"ok\":false,\"error\":\"backend must be auto, gpu, dmap or mdbg\"}");
+        return;
+    }
+    if (backend == CR_BACKEND_GPU && !cr_fw_is_1442()) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"GPU DMA backend is only available on firmware 14.42; use backend=dmap or backend=mdbg\"}");
         return;
     }
     cr_log("web: read request va=0x%llx len=%d backend=%s", (unsigned long long)va, len,
@@ -1042,15 +1077,29 @@ static void handle_read(const char *query, sb_t *sb, int *status)
         } else if (backend == CR_BACKEND_MDBG) {
             used = "mdbg";
             rc = cr_mdbg_read(t.pid, va, b, (size_t)len);
-        } else if (backend == CR_BACKEND_AUTO && !cr_fw_is_1442()) {
-            /* 14.42-only GPU backend: try Sony's mdbg debug read first (it
-               may be able to read execute-only code pages), then fall back
-               to DMAP for everything that is not marked XO. */
-            used = "mdbg";
-            rc = cr_mdbg_read(t.pid, va, b, (size_t)len);
+        } else if (backend == CR_BACKEND_AUTO) {
+            /* On 10.01 try Sony's mdbg debug read first (it can read
+               execute-only text), then DMAP. On 14.42 use DMAP directly for
+               normal pages; NPTXO-protected text is safely refused by
+               dmap_page_safe() and GPU remains opt-in. Never open /dev/gc
+               from Auto unless the direct map is unavailable. */
+            if (!cr_fw_is_1442()) {
+                used = "mdbg";
+                rc = cr_mdbg_read(t.pid, va, b, (size_t)len);
+            }
             if (rc != 0 && cr_dmap_available()) {
                 used = "dmap";
                 rc = cr_dmap_read(t.pid, va, b, (size_t)len);
+            }
+            if (rc != 0 && !cr_dmap_available() && cr_fw_is_1442()) {
+                used = "gpu";
+                pthread_mutex_lock(&g_gpu_mtx);
+                if (gpu_ready_locked() == 0) {
+                    if (verbose) gpu_dma_set_verbose(g_gpu, 1);
+                    rc = gpu_dma_read_va(g_gpu, t.pid, va, b, (size_t)len);
+                    gpu_finish_locked();
+                }
+                pthread_mutex_unlock(&g_gpu_mtx);
             }
         } else {
             used = "gpu";
@@ -1061,18 +1110,10 @@ static void handle_read(const char *query, sb_t *sb, int *status)
                 gpu_finish_locked();
             }
             pthread_mutex_unlock(&g_gpu_mtx);
-            if (rc != 0 && backend == CR_BACKEND_AUTO && cr_dmap_available()) {
-                used = "dmap";
-                rc = cr_dmap_read(t.pid, va, b, (size_t)len);
-            }
         }
     }
     if (rc != 0) {
-        if (backend == CR_BACKEND_GPU && !cr_fw_is_1442()) {
-            sb_puts(sb, "{\"ok\":false,\"error\":\"GPU DMA backend is only available on firmware 14.42; use backend=dmap or backend=mdbg\"}");
-        } else {
-            sb_printf(sb, "{\"ok\":false,\"error\":\"memory read failed (backend=%s)\"}", used);
-        }
+        sb_printf(sb, "{\"ok\":false,\"error\":\"memory read failed (backend=%s)\"}", used);
     } else {
         sb_puts(sb, "{\"ok\":true,\"va\":\"0x");
         sb_printf(sb, "%llx\",\"backend\":\"%s\",\"hex\":\"", (unsigned long long)va, used);
@@ -1139,13 +1180,18 @@ static void handle_write(const char *query, sb_t *sb, int *status)
     pthread_mutex_lock(&g_gpu_mtx);
     int rc = -1;
     int use_dmap = 0, use_gpu = 0;
-    if (backend == CR_BACKEND_DMAP) use_dmap = 1;
-    else if (!gpu_supported) use_dmap = 1;
-    else if (gpu_ready_locked() == 0) use_gpu = 1;
-    else if (backend == CR_BACKEND_AUTO) use_dmap = 1;
+    if (backend == CR_BACKEND_DMAP) {
+        use_dmap = 1;
+    } else if (backend == CR_BACKEND_AUTO) {
+        /* DMAP is the preferred backend on both 10.01 and 14.42; only fall
+           back to the GPU if the direct map is unavailable. */
+        if (cr_dmap_available()) use_dmap = 1;
+        else if (gpu_supported && gpu_ready_locked() == 0) use_gpu = 1;
+    } else if (gpu_supported && gpu_ready_locked() == 0) {
+        use_gpu = 1;
+    }
     if (use_dmap && !cr_dmap_available()) use_dmap = 0;
     if (use_gpu || use_dmap) {
-        if (backend == CR_BACKEND_DMAP) use_dmap = 1;
         int xo = 0;
         if (cr_page_xo(t.pid, va, &xo) == 0 && xo && !allow_code) {
             cr_log("write refused: 0x%llx is execute-only (set allow_code=1)", (unsigned long long)va);
@@ -1270,11 +1316,11 @@ static void handle_logs(const char *query, sb_t *sb, int *status)
 
 /* ---- HTTP server ----------------------------------------------------- */
 
-static int config_port(void)
+static int config_port_file(const char *path)
 {
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
     int port = 7422;
-    FILE *f = fopen(CR_DATA_DIR "/config.ini", "r");
-    if (!f) return port;
     char line[256];
     while (fgets(line, sizeof line, f)) {
         char *s = line;
@@ -1290,6 +1336,15 @@ static int config_port(void)
     }
     fclose(f);
     return port;
+}
+
+static int config_port(void)
+{
+    int port = config_port_file(CR_DATA_DIR "/config.ini");
+    if (port >= 0) return port;
+    port = config_port_file(CR_LEGACY_DATA_DIR "/config.ini");
+    if (port >= 0) return port;
+    return 7422;
 }
 
 static void send_all(int fd, const char *p, size_t n)
@@ -1498,8 +1553,8 @@ int cr_web_serve(void)
         char ip[64];
         local_ip(ip, sizeof ip);
         if (!network_down) {
-            if (ip[0]) cr_log("CheatRunner-ng %s listening on http://%s:%d", CR_VERSION, ip, port);
-            else cr_log("CheatRunner-ng %s listening on port %d", CR_VERSION, port);
+            if (ip[0]) cr_log("GhostPatch %s listening on http://%s:%d", CR_VERSION, ip, port);
+            else cr_log("GhostPatch %s listening on port %d", CR_VERSION, port);
         }
         for (;;) {
             int c = accept(fd, NULL, NULL);

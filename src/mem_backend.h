@@ -7,11 +7,15 @@
 
 /* Process page-table inspection and CPU/DMAP fallback memory access.
    On firmware 14.42 a page with the XO bit (bit 58) must never be read or
-   written through the direct map: doing so traps the console. On 10.01 the
-   direct-map alias of an XO game page is a normal mapping without bit 58 and
-   can be used to patch execute-only code (verified on hardware); the helpers
-   allow that exception only on the 10.01 family and still refuse any page
-   whose direct-map PTE itself carries the XO bit. */
+   written through the direct map: doing so traps the console. Besides the
+   guest PTE XO bit, 14.42 enables NPTXO in the hypervisor, which marks
+   userland XO/text-container guest-physical pages as XO in the nested page
+   tables; the direct map aliases the same guest-physical frame, so DMAP does
+   not bypass that protection. On 10.01 the direct-map alias of an XO game
+   page is a normal mapping without bit 58 and can be used to patch
+   execute-only code (verified on hardware); the helpers allow that exception
+   only on the 10.01 family and still refuse any page whose direct-map PTE
+   itself carries the XO bit. */
 
 int cr_page_xo(pid_t pid, uint64_t va, int *is_xo);
 int cr_pte_probe(pid_t pid, uint64_t va, uint64_t *pte_out, uint64_t *pa_out,

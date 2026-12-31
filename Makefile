@@ -1,11 +1,11 @@
-# CheatRunner-ng - PS5 cheat runner focused on PS-Game-Patch XML
+# GhostPatch - PS5 cheat runner focused on PS-Game-Patch XML
 #
 # Firmware support: 14.42 uses the GPU DMA + DMAP backends; 10.01 (and other
 # firmwares known to the SDK) uses the DMAP backend only (the 14.42-only GPU
 # path is disabled at runtime).
 #
 # Build:
-#   make                 -> build/CheatRunner-ng.elf
+#   make                 -> build/GhostPatch.elf
 #   make test            -> host self-test (parser + planning engine)
 #   make clean
 #
@@ -15,7 +15,7 @@
 
 VERSION ?= 0.1.0
 BUILD   := build
-TARGET  := $(BUILD)/CheatRunner-ng.elf
+TARGET  := $(BUILD)/GhostPatch.elf
 
 PS5_PAYLOAD_SDK ?=
 SDK_ROOT := $(patsubst %/toolchain/prospero.mk,%,$(firstword \
@@ -36,7 +36,7 @@ STRIP  := $(SDK_ROOT)/bin/prospero-strip
 SRC_C  := $(wildcard src/*.c)
 HDRS   := $(wildcard src/*.h)
 OBJS   := $(patsubst src/%.c,$(BUILD)/obj/%.o,$(SRC_C))
-CFLAGS := -O2 -Wall -Wextra -Werror -pthread -I$(BUILD) -Isrc -DCHEATRUNNER_VERSION=\"$(VERSION)\" -DCR_VERSION=\"$(VERSION)\"
+CFLAGS := -O2 -Wall -Wextra -Werror -pthread -I$(BUILD) -Isrc -DGHOSTPATCH_VERSION=\"$(VERSION)\" -DCR_VERSION=\"$(VERSION)\"
 LDFLAGS := -pthread -Wl,--gc-sections
 
 .PHONY: all clean test

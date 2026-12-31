@@ -1,3 +1,3 @@
-# CheatRunner-ng configuration (copy to /data/CheatRunner-ng/config.ini if needed)
+# GhostPatch configuration (copy to /data/GhostPatch/config.ini if needed)
 # Dashboard HTTP port (default 7422; if busy it tries 7422..7431)
 port=7422

@@ -1,4 +1,4 @@
-/* Copyright (C) 2026 the CheatRunner-ng contributors
+/* Copyright (C) 2026 the GhostPatch contributors
    XML patch format parser adapted from phantomptr/ps5upload
    (payload/src/game_patch.c, GPLv3+).
 

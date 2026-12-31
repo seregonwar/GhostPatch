@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>CheatRunner-ng</title>
+<title>GhostPatch</title>
 <style>
 :root{--bg:#0c0912;--card:#17111f;--card2:#1f172b;--line:#352742;--txt:#f1e8fa;--dim:#aa98bd;--accent:#b56cff;--ok:#4ade80;--bad:#fb7185;--warn:#fbbf24}
 *{box-sizing:border-box}
@@ -49,7 +49,7 @@ summary{cursor:pointer;color:var(--dim)}
 </head>
 <body>
 <header>
-  <h1>CheatRunner-ng</h1>
+  <h1>GhostPatch</h1>
   <span class="badge" id="ver">v?</span>
   <span class="badge" id="fw">FW ?</span>
   <span class="badge" id="gpu">GPU idle</span>
@@ -66,9 +66,9 @@ summary{cursor:pointer;color:var(--dim)}
         <label class="small"><input type="checkbox" id="allowCode" checked>Consenti scrittura su pagine execute-only (XO)</label>
         <label class="small"><input type="checkbox" id="verboseGpu">Log GPU dettagliato</label>
         <select id="backend" title="Backend memoria">
-          <option value="auto">Backend: Auto (DMAP → GPU su 14.42)</option>
+          <option value="auto">Backend: Auto (DMAP; GPU solo se disponibile)</option>
           <option value="gpu">Backend: GPU DMA (solo 14.42)</option>
-          <option value="dmap">Backend: DMAP (solo non-XO)</option>
+          <option value="dmap">Backend: DMAP</option>
         </select>
       </div>
     </div>
@@ -133,6 +133,8 @@ function renderStatus(d){
   if (be) {
     const gpuOpt = Array.from(be.options).find(o => o.value === "gpu");
     if (gpuOpt) gpuOpt.disabled = !d.gpuSupported;
+    const dmapOpt = Array.from(be.options).find(o => o.value === "dmap");
+    if (dmapOpt) dmapOpt.textContent = d.dmapXo ? "Backend: DMAP (XO via alias)" : "Backend: DMAP (non-XO)";
     if (!d.gpuSupported && be.value === "gpu") be.value = "auto";
   }
   const g = d.game || {};

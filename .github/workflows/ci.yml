@@ -48,19 +48,19 @@ jobs:
           tools/fetch-sdk-1442.sh "$RUNNER_TEMP/ps5-payload-sdk"
           echo "PS5_PAYLOAD_SDK=$RUNNER_TEMP/ps5-payload-sdk" >> "$GITHUB_ENV"
 
-      - name: Build CheatRunner-ng.elf
+      - name: Build GhostPatch.elf
         run: |
           make clean
           make -j"$(nproc)"
-          sha256sum build/CheatRunner-ng.elf > build/CheatRunner-ng.elf.sha256
-          file build/CheatRunner-ng.elf
-          cat build/CheatRunner-ng.elf.sha256
+          sha256sum build/GhostPatch.elf > build/GhostPatch.elf.sha256
+          file build/GhostPatch.elf
+          cat build/GhostPatch.elf.sha256
 
       - name: Upload ELF artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CheatRunner-ng-elf
+          name: GhostPatch-elf
           path: |
-            build/CheatRunner-ng.elf
-            build/CheatRunner-ng.elf.sha256
+            build/GhostPatch.elf
+            build/GhostPatch.elf.sha256
           if-no-files-found: error

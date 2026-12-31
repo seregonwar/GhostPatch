@@ -1,4 +1,4 @@
-/* Copyright (C) 2026 the CheatRunner-ng contributors
+/* Copyright (C) 2026 the GhostPatch contributors
 
 This program is free software; you can redistribute it and/or modify it
 under the terms of the GNU General Public License as published by the
@@ -15,7 +15,7 @@ with this program; if not, see <http://www.gnu.org/licenses/>. */
 
 /* PS5 self-jailbreak, adapted from seregonwar/MemDBG privilege.c (GPLv3,
    memdbg_privilege_jailbreak_self). Only the self-escalation path is kept:
-   CheatRunner-ng never attaches to or elevates another process. */
+   GhostPatch never attaches to or elevates another process. */
 
 #include "privilege.h"
 

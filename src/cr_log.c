@@ -83,7 +83,7 @@ void cr_log(const char *fmt, ...)
     tail_append(line);
     fputs(line, stdout);
     fflush(stdout);
-    klog_printf("CheatRunner-ng: %.*s\n", n, msg);
+    klog_printf("GhostPatch: %.*s\n", n, msg);
 
     cr_mkdirs(CR_DATA_DIR);
     FILE *f = fopen(CR_LOG_PATH, "a");
